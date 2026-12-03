@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { GlassView } from "expo-glass-effect";
@@ -19,6 +19,28 @@ type Position = {
   updated_at?: string;
 };
 
+type PositionRow = Position & { shuttle_id: string };
+
+/** Among checked-in buses, prefer the freshest GPS plot. */
+function newestCheckedIn(
+  pollingIds: string[],
+  byId: Record<string, Position>,
+): Position | null {
+  let best: Position | null = null;
+  let bestAt = -1;
+  for (const id of pollingIds) {
+    const row = byId[id];
+    if (!row || typeof row.lat !== "number" || typeof row.lng !== "number") {
+      continue;
+    }
+    const at = row.updated_at ? Date.parse(row.updated_at) : 0;
+    if (!Number.isFinite(at) || at < bestAt) continue;
+    best = row;
+    bestAt = at;
+  }
+  return best;
+}
+
 type Props = {
   /** Distance from the screen bottom to the sheet, so it clears the tab bar. */
   sheetBottom: number;
@@ -31,7 +53,10 @@ export function ShuttleModule({ sheetBottom }: Props) {
   const [pickedMode, setMode] = useState<ShuttleMode>("rider");
   // Students and faculty stay on the rider sheet.
   const mode: ShuttleMode = canDrive ? pickedMode : "rider";
-  const [position, setPosition] = useState<Position | null>(null);
+  const [positionsById, setPositionsById] = useState<Record<string, Position>>(
+    {},
+  );
+  const [pollingIds, setPollingIds] = useState<string[]>([]);
   const [stops, setStops] = useState<MapStop[]>([]);
   const [selectedStopId, setSelectedStopId] = useState<string | null>(null);
   const [stopFocus, setStopFocus] = useState<{ id: string; n: number } | null>(
@@ -40,7 +65,14 @@ export function ShuttleModule({ sheetBottom }: Props) {
   const [mapPick, setMapPick] = useState<{ id: string; n: number } | null>(null);
   const [coverFraction, setCoverFraction] = useState(0);
   const [driverShuttleId, setDriverShuttleId] = useState(DEFAULT_SHUTTLE_ID);
-  const mapShuttleId = mode === "driver" ? driverShuttleId : DEFAULT_SHUTTLE_ID;
+
+  const position = useMemo(() => {
+    if (mode === "driver") {
+      return positionsById[driverShuttleId] ?? null;
+    }
+    // Rider: only checked-in buses; if several, newest GPS.
+    return newestCheckedIn(pollingIds, positionsById);
+  }, [mode, driverShuttleId, pollingIds, positionsById]);
 
   useEffect(() => {
     let cancelled = false;
@@ -76,34 +108,74 @@ export function ShuttleModule({ sheetBottom }: Props) {
     };
   }, []);
 
-  // Shared Realtime feed so the map updates for both Rider and Driver views.
+  // Who is checked in (API in-memory polls) — riders only follow these.
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => {
+      fetch(`${apiUrl}/shuttles`)
+        .then((res) => res.json())
+        .then((body: { shuttles?: Array<{ id: string; polling: boolean }> }) => {
+          if (cancelled) return;
+          setPollingIds(
+            (body.shuttles ?? [])
+              .filter((shuttle) => shuttle.polling)
+              .map((shuttle) => shuttle.id),
+          );
+        })
+        .catch(() => {});
+    };
+    load();
+    const id = setInterval(load, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
+
+  // All shuttle GPS rows — rider picks among checked-in; driver uses their bus.
   useEffect(() => {
     if (!supabase) return;
     const client = supabase;
-    setPosition(null);
 
     client
       .from("shuttle_positions")
-      .select("lat,lng,heading,updated_at")
-      .eq("shuttle_id", mapShuttleId)
-      .maybeSingle()
+      .select("shuttle_id,lat,lng,heading,updated_at")
       .then(({ data }) => {
-        if (data) setPosition(data as Position);
+        if (!data) return;
+        const next: Record<string, Position> = {};
+        for (const row of data as PositionRow[]) {
+          if (!row.shuttle_id || typeof row.lat !== "number") continue;
+          next[row.shuttle_id] = {
+            lat: row.lat,
+            lng: row.lng,
+            heading: row.heading ?? null,
+            updated_at: row.updated_at,
+          };
+        }
+        setPositionsById(next);
       });
 
     const channel = client
-      .channel(`shuttle_positions_map_${mapShuttleId}`)
+      .channel("shuttle_positions_map_all")
       .on(
         "postgres_changes",
         {
           event: "*",
           schema: "public",
           table: "shuttle_positions",
-          filter: `shuttle_id=eq.${mapShuttleId}`,
         },
         (payload) => {
-          const row = payload.new as Position | undefined;
-          if (row && typeof row.lat === "number") setPosition(row);
+          const row = payload.new as PositionRow | undefined;
+          if (!row?.shuttle_id || typeof row.lat !== "number") return;
+          setPositionsById((prev) => ({
+            ...prev,
+            [row.shuttle_id]: {
+              lat: row.lat,
+              lng: row.lng,
+              heading: row.heading ?? null,
+              updated_at: row.updated_at,
+            },
+          }));
         },
       )
       .subscribe();
@@ -111,7 +183,7 @@ export function ShuttleModule({ sheetBottom }: Props) {
     return () => {
       void client.removeChannel(channel);
     };
-  }, [mapShuttleId]);
+  }, []);
 
   return (
     <View style={styles.root}>
@@ -232,11 +304,15 @@ export function ShuttleModule({ sheetBottom }: Props) {
           sheetBottom={sheetBottom}
           onShuttleId={setDriverShuttleId}
           onLocalPosition={(p) =>
-            setPosition({
-              lat: p.lat,
-              lng: p.lng,
-              heading: p.heading,
-            })
+            setPositionsById((prev) => ({
+              ...prev,
+              [driverShuttleId]: {
+                lat: p.lat,
+                lng: p.lng,
+                heading: p.heading,
+                updated_at: new Date().toISOString(),
+              },
+            }))
           }
           onCoverFraction={setCoverFraction}
         />
